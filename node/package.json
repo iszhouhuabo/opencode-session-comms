@@ -1,0 +1,16 @@
+{
+  "name": "project-comms",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local multi-agent inbox for one Git project",
+  "type": "module",
+  "bin": {
+    "project-comms": "./comms.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test ../test/comms.test.mjs"
+  }
+}

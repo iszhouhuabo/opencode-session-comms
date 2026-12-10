@@ -1,11 +1,1 @@
-node_modules/
-dist/
-*.tgz
-coverage/
-.DS_Store
-validation/install-backup/
-validation/runtime/
-validation/runtime-smoke-report.json
-validation/live-presence/
-validation/write-measurement/
-native/lib/
+target/
