@@ -987,6 +987,7 @@ export function sameProject(a: string, b: string): boolean {
 export type IntentLeg = "question" | "answer";
 
 export type DeliveryIntent = {
+  senderLabel?: string;
   id: string;
   leg: IntentLeg;
   targetPeer: string;
@@ -1071,6 +1072,7 @@ export type PlanResult = {
 };
 
 export type QuestionInput = {
+  senderLabel?: string;
   messageID: string;
   targetPeer: string;
   fromSession: string;
@@ -1099,7 +1101,7 @@ export type DispatchSessionMeta = {
 export type DispatchHost = {
   sessionMeta(sessionID: string): Promise<DispatchSessionMeta>;
   managedPeerID(directory: string, sessionID: string, signal?: AbortSignal): Promise<string | null>;
-  synthetic(input: { sessionID: string; id: string; text: string }): Promise<void>;
+  synthetic(input: { sessionID: string; id: string; text: string; description: string }): Promise<void>;
 };
 
 export function createDeliveryQueue(options: QueueOptions) {
@@ -1239,6 +1241,7 @@ export function createDeliveryQueue(options: QueueOptions) {
       }
       makeRoom();
       intents.set(input.messageID, {
+        senderLabel: input.senderLabel ?? input.fromPeer,
         id: input.messageID,
         leg: "question",
         targetPeer: input.targetPeer,
@@ -1254,7 +1257,7 @@ export function createDeliveryQueue(options: QueueOptions) {
     },
 
     /** Admits an answer only when its receipt names the addressed peer and asker. */
-    answerFor(questionID: string, reply: SentMessage & { sessionID?: string }): PlanResult {
+    answerFor(questionID: string, reply: SentMessage & { sessionID?: string; senderLabel?: string }): PlanResult {
       prune();
       if (!validMessageID(questionID) || !reply || !validMessageID(reply.id)) {
         return { queued: false, reason: "invalid-message-id" };
@@ -1290,6 +1293,7 @@ export function createDeliveryQueue(options: QueueOptions) {
       }
       makeRoom();
       intents.set(reply.id, {
+        senderLabel: reply.senderLabel ?? reply.from,
         id: reply.id,
         leg: "answer",
         targetPeer: question.askerPeer,
@@ -1469,7 +1473,9 @@ export function createDeliveryQueue(options: QueueOptions) {
           if (!stillOwned(intent.id)) break;
           markAttempt(intent.id);
           try {
-            await host.synthetic({ sessionID, id: wakeID, text });
+            const kind = intent.leg === "question" ? "Question" : "Reply";
+            const description = `Project Comms · ${kind} from ${intent.senderLabel ?? "a project peer"}`;
+            await host.synthetic({ sessionID, id: wakeID, text, description });
             markDelivered(intent.id, sessionID, wakeID);
             delivered += 1;
           } catch {
@@ -1544,7 +1550,7 @@ export function normalizeSentMessage(value: unknown): SentMessage | null {
 
 export type DeliveryHost = {
   managed(directory: string, sessionId: string): boolean;
-  selfPeerID(directory: string, sessionId: string): Promise<string | null>;
+  selfPeer(directory: string, sessionId: string): Promise<{ id: string; label: string } | null>;
 };
 
 export type SenderFacts = {
@@ -1599,14 +1605,14 @@ export async function planDelivery(
   if (!host.managed(input.directory, input.sessionId)) {
     return { leg, queued: false, reason: "unmanaged-sender" };
   }
-  let self: string | null = null;
+  let self: { id: string; label: string } | null = null;
   try {
-    self = await host.selfPeerID(input.directory, input.sessionId);
+    self = await host.selfPeer(input.directory, input.sessionId);
   } catch {
     self = null;
   }
   if (!self) return { leg, queued: false, reason: "sender-unresolved" };
-  if (self !== sent.from) return { leg, queued: false, reason: "receipt-sender-mismatch" };
+  if (self.id !== sent.from) return { leg, queued: false, reason: "receipt-sender-mismatch" };
 
   if (isAnswer) {
     if (!validMessageID(input.replyTo)) {
@@ -1615,16 +1621,17 @@ export async function planDelivery(
     if (sent.replyTo !== input.replyTo) {
       return { leg, queued: false, reason: "receipt-reply-mismatch" };
     }
-    const plan = queue.answerFor(input.replyTo, { ...sent, sessionID: input.sessionId });
+    const plan = queue.answerFor(input.replyTo, { ...sent, sessionID: input.sessionId, senderLabel: self.label });
     return { leg, ...plan, requestID: input.replyTo };
   }
 
-  if (sent.to === self) return { leg, queued: false, reason: "self-target" };
+  if (sent.to === self.id) return { leg, queued: false, reason: "self-target" };
   const plan = queue.addQuestion({
     messageID: sent.id,
     targetPeer: sent.to,
     fromSession: input.sessionId,
-    fromPeer: self,
+    fromPeer: self.id,
+    senderLabel: self.label,
     directory: input.directory,
   });
   return { leg, ...plan, requestID: sent.id };
@@ -1695,11 +1702,20 @@ function credentialIsManaged(directory: string, sessionId: string): boolean {
   return cred.tokenFile.startsWith(tokenStoreDir() + path.sep);
 }
 
-async function readManagedPeerID(
+export function rosterLabel(peer: { id: string; title?: unknown; name?: unknown }): string {
+  for (const value of [peer.title, peer.name]) {
+    if (typeof value !== "string" || value.length > 120 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) continue;
+    const label = value.trim();
+    if (label) return label;
+  }
+  return peer.id;
+}
+
+async function readManagedPeer(
   directory: string,
   sessionID: string,
   signal?: AbortSignal,
-): Promise<string | null> {
+): Promise<{ id: string; label: string } | null> {
   if (!credentialIsManaged(directory, sessionID)) return null;
   const cred = findExistingCredential(directory, sessionID)!;
   try {
@@ -1707,10 +1723,10 @@ async function readManagedPeerID(
       signal,
       timeoutMs: PEEK_TIMEOUT_MS,
     });
-    const peers = JSON.parse(raw) as Array<{ id?: unknown; self?: unknown }>;
+    const peers = JSON.parse(raw) as Array<{ id?: unknown; self?: unknown; title?: unknown; name?: unknown }>;
     if (!Array.isArray(peers)) return null;
     const self = peers.find((peer) => peer && peer.self === true);
-    return self && validPeerID(self.id) ? self.id : null;
+    return self && validPeerID(self.id) ? { id: self.id, label: rosterLabel({ ...self, id: self.id }) } : null;
   } catch {
     return null;
   }
@@ -1744,8 +1760,8 @@ export function rpcDispatchHost(ctx: any): DispatchHost {
         archived: meta.archived,
       };
     },
-    managedPeerID: (directory, sessionID, signal) =>
-      readManagedPeerID(directory, sessionID, signal),
+    managedPeerID: async (directory, sessionID, signal) =>
+      (await readManagedPeer(directory, sessionID, signal))?.id ?? null,
     synthetic: async (input) => {
       if (typeof ctx?.session?.synthetic !== "function") {
         throw new Error("synthetic delivery is unavailable");
@@ -1755,6 +1771,7 @@ export function rpcDispatchHost(ctx: any): DispatchHost {
         sessionID: input.sessionID,
         id: input.id,
         text: input.text,
+        description: input.description,
         delivery: "queue",
       });
     },
@@ -1814,8 +1831,8 @@ export default {
               deliveryQueue,
               {
                 managed: credentialIsManaged,
-                selfPeerID: (directory, sessionId) =>
-                  readManagedPeerID(directory, sessionId, context.signal),
+                selfPeer: (directory, sessionId) =>
+                  readManagedPeer(directory, sessionId, context.signal),
               },
               {
                 action: params.action,

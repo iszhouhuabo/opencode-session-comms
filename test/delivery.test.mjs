@@ -30,6 +30,8 @@ const {
   parsePollInput,
   planDelivery,
   questionWakeText,
+  rosterLabel,
+  rpcDispatchHost,
   sameProject,
   validMessageID,
   wakeMessageID,
@@ -87,8 +89,10 @@ function questionInput(overrides = {}) {
 function planHost(overrides = {}) {
   return {
     managed: () => true,
-    selfPeerID: async (_directory, sessionId) =>
-      sessionId === SESSION_B ? PEER_B : sessionId === SESSION_C ? PEER_C : PEER_A,
+    selfPeer: async (_directory, sessionId) => ({
+      id: sessionId === SESSION_B ? PEER_B : sessionId === SESSION_C ? PEER_C : PEER_A,
+      label: sessionId === SESSION_B ? "Build chat" : "Design chat",
+    }),
     ...overrides,
   };
 }
@@ -233,7 +237,7 @@ test("an ask is refused when the sender cannot be verified", async () => {
   {
     const { queue } = newQueue();
     assert.equal(
-      (await planDelivery(queue, planHost({ selfPeerID: async () => null }), { ...base, sender: SENDER_OK }))
+      (await planDelivery(queue, planHost({ selfPeer: async () => null }), { ...base, sender: SENDER_OK }))
         .reason,
       "sender-unresolved",
     );
@@ -343,6 +347,33 @@ test("dispatch delivers a correlated answer to the asker", async () => {
   assert.equal(await queue.dispatch(host, [SESSION_A]), 1);
   assert.equal(calls[0].sessionID, SESSION_A);
   assert.ok(calls[0].text.includes(REPLY));
+  assert.equal(calls[0].description, `Project Comms · Reply from ${PEER_B}`);
+});
+
+test("only the verified roster label reaches the synthetic description on each leg", async () => {
+  const { queue } = newQueue();
+  const calls = [];
+  const { host } = dispatchHost({ synthetic: rpcDispatchHost({ session: { synthetic: async input => calls.push(input) } }).synthetic });
+  const base = { sender: SENDER_OK, directory: DIR };
+  for (const [action, sessionId, id, from, to, target, replyTo] of [
+    ["ask", SESSION_A, QUESTION, PEER_A, PEER_B, SESSION_B],
+    ["reply", SESSION_B, REPLY, PEER_B, PEER_A, SESSION_A, QUESTION],
+  ]) {
+    await planDelivery(queue, planHost(), { ...base, action, sessionId, replyTo, sent: { id, from, to, replyTo, text: "private peer body", title: "fake sender" } });
+    assert.equal(await queue.dispatch(host, [target]), 1);
+  }
+  assert.deepEqual(calls.map(x => x.description), ["Project Comms · Question from Design chat", "Project Comms · Reply from Build chat"]);
+  assert.deepEqual(calls.map(x => x.text), [questionWakeText(QUESTION), answerWakeText(REPLY)]);
+  assert.ok(calls.every(x => x.delivery === "queue"));
+  assert.doesNotMatch(JSON.stringify(calls), /private peer body|fake sender/);
+});
+
+test("roster labels prefer a single-line public title, then name, then peer ID", () => {
+  assert.equal(rosterLabel({ id: PEER_A, title: "Design chat", name: "Designer" }), "Design chat");
+  for (const title of [null, "", "bad\nlabel", "bad\u202elabel", "x".repeat(121)]) {
+    assert.equal(rosterLabel({ id: PEER_A, title, name: "Designer" }), "Designer");
+    assert.equal(rosterLabel({ id: PEER_A, title }), PEER_A);
+  }
 });
 
 test("dispatch short-circuits with no pending work before scanning sessions", async () => {
