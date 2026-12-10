@@ -208,7 +208,7 @@ impl EnrollmentKind {
         }
     }
 
-    pub(crate) fn from_display(self) -> Option<String> {
+    pub(crate) fn sender_display_name(self) -> Option<String> {
         match self {
             Self::Operator => Some("operatore".to_owned()),
             Self::Named => None,
@@ -1151,7 +1151,7 @@ fn insert_message(
 ) -> Result<PublicMessage> {
     let now = now_ms()?;
     let id = new_id("m")?;
-    let from_display = from.enrollment.from_display();
+    let from_display = from.enrollment.sender_display_name();
     let mut statement = database
         .prepare_cached(
             "INSERT INTO messages (id, project, sender, recipient, text, reply_to, created_at)
