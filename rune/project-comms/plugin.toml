@@ -1,0 +1,6 @@
+id = "project-comms"
+name = "Project Comms"
+version = "0.1.0"
+contract = "1.0"
+description = "Reports this window's open local sessions so pending peer questions and answers reach the right chat"
+entry = "init.js"

@@ -36,6 +36,9 @@ case "\${1:-}" in
     printf '[{"id":"p_self","name":"%s","self":true}]\\n' "\${PEER_NAME:-Peer}"
     ;;
   inbox)
+    if [ -n "\${INBOX_OLD:-}" ]; then
+      printf '{"id":"%s","text":"old peer history"}\\n' "\${INBOX_OLD}"
+    fi
     printf '{"id":"m_%s","text":"hello"}\\n' "\${INBOX_ID:-one}"
     ;;
   withdraw)
@@ -80,6 +83,8 @@ function runChild(code, env) {
       PROJECT_COMMS_BIN: env.bin,
       PEER_NAME: env.peerName ?? "Peer",
       FAIL_WITHDRAW: env.failWithdraw ? "1" : "0",
+      INBOX_ID: env.inboxId ?? "one",
+      INBOX_OLD: env.inboxOld ?? "",
       NODE_NO_WARNINGS: "1",
       LANG: "C",
     },
@@ -192,4 +197,38 @@ test("stale pruning removes token, cwd and cursor only after withdrawal succeeds
   for (const name of f.stale) {
     assert.equal(existsSync(join(f.tokenDir, name)), false, `${name} was retained`);
   }
+});
+
+test("a filtered inbox read shows only the validated message and keeps the cursor", (t) => {
+  const f = fixture(t);
+  const out = runChild(
+    `
+import { existsSync, readdirSync } from "node:fs";
+import { runProjectComms } from ${JSON.stringify(pluginUrl)};
+
+const options = { sessionId: "ses_inbox_filter" };
+await runProjectComms(process.cwd(), { action: "join", name: "Reader" }, options);
+const filtered = await runProjectComms(process.cwd(), { action: "inbox", messageId: "m_target" }, options);
+const missing = await runProjectComms(process.cwd(), { action: "inbox", messageId: "m_absent" }, options);
+let rejected = false;
+try {
+  await runProjectComms(process.cwd(), { action: "inbox", messageId: "not an id" }, options);
+} catch {
+  rejected = true;
+}
+const dir = process.env.XDG_STATE_HOME + "/opencode-project-comms";
+process.stdout.write(JSON.stringify({
+  filtered,
+  missing,
+  rejected,
+  cursor: readdirSync(dir).some((entry) => entry.startsWith("cursor-")),
+}) + "\\n");
+`,
+    { ...f, inboxId: "target", inboxOld: "m_old" },
+  );
+  assert.match(out.filtered, /m_target/);
+  assert.doesNotMatch(out.filtered, /m_old|old peer history/, "old inbox history leaked");
+  assert.equal(out.missing, "No matching message.");
+  assert.equal(out.rejected, true);
+  assert.equal(out.cursor, false, "a filtered read must not advance the cursor");
 });

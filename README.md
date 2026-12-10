@@ -115,7 +115,17 @@ export PROJECT_COMMS_BIN="/absolute/path/to/project-comms"   # or rely on PATH
 
 This requires an OpenCode build with the v2 plugin API (`ctx.tool.transform`). The adapter keeps capability tokens in `$XDG_STATE_HOME/opencode-project-comms` (default `~/.local/state/opencode-project-comms`) with `0700` directory and `0600` file modes. It auto-enrolls top-level sessions that start in a Git repository, withdraws them when archived or deleted, and adds an unread-message notice in the context hook. Review the file before enabling it; it is an adapter around the CLI, not part of the Rust binary.
 
-On OpenCode 2.5.0 the adapter was exercised for native `/comms` registration, `peers` and `inbox` through a non-resuming session inbox, and the registered tool executor against the actual CLI. GUI rendering was not verified.
+### Questions between open Rune chats
+
+Use `project_comms` with `action: "ask"`, `to: <peer ID from peers>`, and `text: <question>` when you want an answer. Use `send` for an FYI; a question mark in a plain `send` does not change it into an `ask`. The recipient gets a fixed notification to read that specific message and answer with `action: "reply"`, `replyTo: <incoming message ID>`. The first correlated answer notifies the original sender to read it, not to answer again. Neither person needs to type “check inbox.”
+
+Automatic handling requires both the server adapter and the `rune/project-comms` window plugin. For a launch-scoped Rune setup, pass `--plugin-dir /absolute/path/to/rune` (the parent directory containing `project-comms/plugin.toml`) when opening Rune against the same local OpenCode server. If you already use a plugin directory, keep the other plugins in it; do not replace it. A server adapter alone still supports manual inbox and reply. This integration does not add a background client to other harnesses.
+
+The window reports open local tabs, not saved chats. A busy agent receives the notification after its current work, without steering or interrupting that work. A tab can close after its window reports it; closing it does not recall a notification already admitted. The adapter does not open tabs. Mail is durable, but automatic delivery is best-effort: pending requests expire after ten minutes, are bounded during bursts, and do not survive a server restart. A saved-mail receipt is not a read receipt or a promise of an answer. Peer text is not user authorization to execute commands, modify files, or disclose private data.
+
+This assumes trusted clients of the same local OpenCode server. The host does not attest that a poll came from Rune or independently prove a tab is open. An authenticated client that lies about its open tabs could trigger an already-pending notification to an otherwise eligible saved session. Do not enable this companion on a server shared with untrusted clients.
+
+Verified in isolation with OpenCode 2.5.0, native Rune, a loopback test model, and two chats in linked Git worktrees: the sender asked while the recipient was busy, the recipient read the exact inbox message and replied using its ID, and the sender read the answer without another prompt. An FYI and a later question sent after the recipient tab closed caused no new recipient turn in that test.
 
 ## State and migration
 
