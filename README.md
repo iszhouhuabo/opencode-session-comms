@@ -7,7 +7,7 @@ It is an independent implementation, not a Pi extension or a compatible Pi broke
 
 ## What this fork changes
 
-This fork adds offline session delivery to `opencode-session-comms@0.2.1` as version `0.2.1-offline.1`. Upstream `main` contains the separate Project Comms implementation.
+This fork adds offline session delivery to `opencode-session-comms@0.2.1` as version `@iszhouhuabo/opencode-session-comms@0.2.1`. Upstream `main` contains the separate Project Comms implementation.
 
 - **Find saved sessions.** Run `list` or `list-cwd` with `connectedOnly: false` to find the full `ses_…` ID of a session with no open tab. The default list still shows only connected sessions.
 - **Send messages without keeping the recipient’s tab open.** `send`, `ask`, and `handover` use OpenCode’s native queue to resume an existing session without a client heartbeat. If the recipient is busy, the message waits for the current turn to finish. The session keeps its conversation history, and the plugin creates no new session or subagent.
@@ -33,10 +33,10 @@ Agent discovery defaults to connected sessions. Open tabs in the terminal UI or 
 To install this fork from npm, remove any upstream `opencode-session-comms` entry from your OpenCode configuration, then run:
 
 ```sh
-opencode plugin add @iszhouhuabo/opencode-session-comms@offline
+opencode plugin add @iszhouhuabo/opencode-session-comms
 ```
 
-Both packages use the same plugin ID, so do not load both at once. The `offline` tag points to the prerelease for this fork.
+Both packages use the same plugin ID, so do not load both at once.
 
 To build from this branch, use Node.js 24 and npm:
 
