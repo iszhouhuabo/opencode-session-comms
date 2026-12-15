@@ -5,17 +5,17 @@ Direct session-to-session messaging and coordination for OpenCode V2.
 This project adapts the coordination model of [Pi Intercom](https://github.com/nicobailon/pi-intercom).
 It is an independent implementation, not a Pi extension or a compatible Pi broker client.
 
-## 这个 fork 有什么不同 / What this fork changes
+## What this fork changes
 
-这是基于 `opencode-session-comms@0.2.1` 的离线会话版（`0.2.1-offline.1`），不是上游 `main` 上的 Project Comms。
+This fork adds offline session delivery to `opencode-session-comms@0.2.1` as version `0.2.1-offline.1`. Upstream `main` contains the separate Project Comms implementation.
 
-- **历史会话可直接联系。** 使用原有的 `list` 或 `list-cwd`，并传 `connectedOnly: false`，查到完整 `ses_…` ID。不传这个参数时，仍默认只列在线会话。
-- **关掉标签页也能收消息并恢复执行。** `send`、`ask` 和 `handover` 不再要求目标有客户端心跳；改用 OpenCode 原生队列恢复已有会话。忙时在当前任务后排队，不打断任务，不创建新会话或 Subagent，原上下文仍在。
-- **同一服务里的不同项目可以互相问答。** 接收方调用 `reply` 后，结果按原请求 ID 回给发起方。原有权限检查、回执、超时、取消和持久化规则不变，不需要额外通信服务。
+- **Find saved sessions.** Run `list` or `list-cwd` with `connectedOnly: false` to find the full `ses_…` ID of a session with no open tab. The default list still shows only connected sessions.
+- **Send messages without keeping the recipient’s tab open.** `send`, `ask`, and `handover` use OpenCode’s native queue to resume an existing session without a client heartbeat. If the recipient is busy, the message waits for the current turn to finish. The session keeps its conversation history, and the plugin creates no new session or subagent.
+- **Get replies across projects on the same server.** When the recipient calls `reply`, the plugin uses the original request ID to return the answer to the sender. Existing permission checks, receipts, timeouts, cancellation, and persistence rules are unchanged. No separate messaging service is required.
 
-**验证范围：** Linux 上真实 OpenCode 2.2.7、2.5.1 已验证历史发现、跨项目双向收发、`ask` 回复和忙时排队。模型响应来自可复现的本地测试桩。单测 239 通过、0 失败、3 个上游既有跳过。Web UI、Desktop/Rune、真实 TUI 和 Windows 未实测。
+**Verified:** Real OpenCode 2.2.7 and 2.5.1 servers on Linux passed tests for saved-session discovery, two-way cross-project delivery, correlated `ask` replies, and queuing while the recipient was busy. Model responses came from a deterministic local test fixture. Unit tests: 239 passed, 0 failed, 3 skipped by upstream. Web UI, Desktop/Rune, the interactive TUI, and Windows were not tested directly.
 
-**边界：** “离线”仅指目标会话没有打开的标签页。OpenCode 服务和模型仍须可用；双方须连接同一服务、使用同一份插件。投递回执不代表目标已执行。
+**Scope:** “Offline” means the target session has no open client tab. Both sessions must use the same running OpenCode server and the same installed copy of the plugin, and the model must be available. A queue receipt confirms acceptance, not that the recipient has processed the message.
 
 ## Requirements
 
