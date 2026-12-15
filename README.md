@@ -30,7 +30,13 @@ Agent discovery defaults to connected sessions. Open tabs in the terminal UI or 
 
 ## Install this fork
 
-This build is not published to npm. `opencode plugin add opencode-session-comms` installs the upstream package, not this fork.
+To install this fork from npm, remove any upstream `opencode-session-comms` entry from your OpenCode configuration, then run:
+
+```sh
+opencode plugin add @iszhouhuabo/opencode-session-comms@offline
+```
+
+Both packages use the same plugin ID, so do not load both at once. The `offline` tag points to the prerelease for this fork.
 
 To build from this branch, use Node.js 24 and npm:
 
@@ -190,7 +196,7 @@ Each client writes its own lease. The TUI numbers updates so a delayed heartbeat
 
 ## RPC contract
 
-The package exports the typed contract as `opencode-session-comms/rpc` for other plugins and clients.
+The package exports the typed contract as `@iszhouhuabo/opencode-session-comms/rpc` for other plugins and clients.
 The server implements list, status, pending, send, ask, reply, acknowledge, cancel, name, handover, presence registration, heartbeat, and unregister methods.
 
 RPC receives a caller-supplied session ID because its SDK context exposes no authenticated session identity.
