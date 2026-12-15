@@ -1016,118 +1016,99 @@ test("agent list defaults to connected peers and history needs an explicit flag"
   assert.match(history, new RegExp(FULL_ID_OTHER));
 });
 
-test("agent outbound actions reject closed targets and obsolete offline overrides", async () => {
+test("offline send, ask, reply, and handover use native queue without presence", async () => {
   const harness = await makeHarness();
   assert.equal(harness.tool.input.properties.allowOffline, undefined);
-  await assert.rejects(
-    harness.call({ action: "send", to: FULL_ID, text: "live", allowOffline: true }),
-    /not connected/,
-  );
-  await assert.rejects(
-    harness.call({ action: "ask", to: FULL_ID, text: "live", timeoutMs: 1000, allowOffline: true }),
-    /not connected/,
-  );
-  await assert.rejects(
-    harness.call({ action: "handover", to: FULL_ID, summary: "live", allowOffline: true }),
-    /not connected/,
-  );
-  assert.equal(harness.calls.prompt.length, 0);
-  assert.equal(journalKeys(harness.calls.storage).length, 0);
+  assert.match(await harness.call({ action: "list", connectedOnly: false, directory: "/repo/b" }), new RegExp(FULL_ID_OTHER));
+  assert.doesNotMatch(await harness.call({ action: "list-cwd", connectedOnly: false }), new RegExp(FULL_ID_OTHER));
+  assert.match(await harness.call({
+    action: "send", to: FULL_ID_OTHER, directory: "/repo/b", text: "offline send",
+  }), /queued/i);
 
-  await assert.rejects(
-    harness.call({ action: "send", to: "Alpha", text: "offline", allowOffline: true }),
-    /require a full session ID/,
-  );
+  const asking = harness.call({ action: "ask", to: FULL_ID, text: "offline question", timeoutMs: 1000 });
+  await waitFor(() => harness.calls.prompt.length === 2);
+  const requestID = requestIDFrom(harness.calls.prompt[1]);
+  await harness.call({ action: "reply", replyTo: requestID, text: "offline answer" }, FULL_ID);
+  assert.match(await asking, /offline answer/);
 
-  await harness.callRpc("send", { sessionID: "ses_current", target: FULL_ID, text: "legacy" });
-  assert.equal(harness.calls.prompt.length, 1);
-  assert.equal(harness.calls.prompt[0].sessionID, FULL_ID);
-  await assert.rejects(
-    harness.call({
-      action: "send",
-      to: "ses_zzzzzzzzzzzzzzzzzzzzzzzzzz",
-      text: "missing",
-      allowOffline: true,
-    }),
-    /session not found/,
-  );
+  await harness.call({ action: "handover", to: FULL_ID, summary: "offline handover" });
+  assert.deepEqual(harness.calls.prompt.map(({ sessionID, delivery, resume }) => ({
+    sessionID, delivery, resume,
+  })), [FULL_ID_OTHER, FULL_ID, FULL_ID].map((sessionID) => ({
+    sessionID, delivery: "queue", resume: true,
+  })));
+  assert.deepEqual(harness.calls.assert.map(({ action }) => action), [
+    "session_comms.send", "session_comms.ask", "session_comms.reply", "session_comms.handover",
+  ]);
+  assert.equal(harness.sessions.length, 3);
+  assert.equal(journalKeys(harness.calls.storage).length, 3);
 });
 
-test("closing the target while permission is awaited fails as confirmed not sent", async () => {
+test("offline ask keeps the local timeout and allows cancellation without retracting input", async () => {
   const harness = await makeHarness();
-  await harness.connect(FULL_ID);
-  harness.calls.assertHook = async () => {
-    await harness.callRpc("unregister", { instanceID: `live-${FULL_ID}` });
-  };
-  await assert.rejects(
-    harness.call({ action: "send", to: FULL_ID, text: "race" }),
-    /not connected/,
-  );
-  assert.equal(harness.calls.assert.length, 1);
-  assert.equal(harness.calls.prompt.length, 0);
-  assert.equal(journalKeys(harness.calls.storage).length, 0);
-  assert.equal((await harness.callRpc("pending", { sessionID: "ses_current" })).outgoing.length, 0);
-});
-
-test("closing the target during the durable intent write fails as known not sent", async () => {
-  const harness = await makeHarness();
-  await harness.connect(FULL_ID);
-  let entered = false;
-  harness.calls.storageSetHook = async (key, value) => {
-    if (!entered && key.startsWith(JOURNAL_PREFIX) && value?.pending === "admission") {
-      entered = true;
-      await harness.callRpc("unregister", { instanceID: `live-${FULL_ID}` });
-    }
-  };
-  await assert.rejects(
-    harness.call({ action: "send", to: FULL_ID, text: "write race" }),
-    /not connected/,
-  );
-  assert.equal(entered, true);
-  assert.equal(harness.calls.prompt.length, 0);
-  const [key] = journalKeys(harness.calls.storage);
-  assert.ok(key, "a known-not-sent journal record should remain");
-  const record = harness.calls.storage.get(key);
-  assert.equal(record.state, "failed");
-  assert.equal(record.pending, undefined);
-  assert.equal(record.uncertain, undefined);
+  const output = await harness.call({
+    action: "ask", to: FULL_ID, text: "offline timeout", timeoutMs: 5,
+  });
+  assert.match(output, /timed out after 5ms/);
+  const requestID = requestIDFrom(harness.calls.prompt[0]);
+  await harness.call({ action: "cancel", replyTo: requestID });
+  assert.equal(harness.calls.prompt.length, 2);
+  assert.equal(harness.calls.prompt[0].resume, true);
+  assert.equal(harness.calls.prompt[1].metadata.kind, "cancel-request");
+  assert.equal(harness.calls.prompt[1].resume, undefined);
   const pending = await harness.callRpc("pending", { sessionID: "ses_current" });
-  assert.equal(pending.outgoing.length, 1);
-  assert.equal(pending.outgoing[0].state, "failed");
-  const requestID = key.slice(JOURNAL_PREFIX.length);
-  await assert.rejects(
-    harness.call({ action: "reply", replyTo: requestID, text: "reply" }, FULL_ID),
-    /was not delivered/,
-  );
-  await assert.rejects(
-    harness.call({ action: "acknowledge", replyTo: requestID }, FULL_ID),
-    /was not delivered/,
-  );
-  await assert.rejects(
-    harness.call({ action: "cancel", replyTo: requestID }),
-    /was not delivered/,
-  );
+  assert.equal(pending.outgoing[0].state, "cancel-requested");
+});
+
+test("offline agent delivery still rejects missing IDs, titles, wrong directories and denied permission", async () => {
+  const harness = await makeHarness({ deny: true });
+  const send = (to, extra = {}) => harness.call({ action: "send", to, text: "offline", ...extra });
+  await assert.rejects(send("Alpha"), /require a full session ID/);
+  await assert.rejects(send("ses_zzzzzzzzzzzzzzzzzzzzzzzzzz"), /session not found/);
+  await assert.rejects(send(FULL_ID_OTHER, { directory: "/repo/a" }), /outside directory/);
+  await assert.rejects(send(FULL_ID_OTHER), /permission denied by policy/);
   assert.equal(harness.calls.prompt.length, 0);
+  assert.equal(journalKeys(harness.calls.storage).length, 0);
+});
+
+test("closing a tab during permission or durable intent still admits once", async () => {
+  for (const phase of ["permission", "intent"]) {
+    const harness = await makeHarness();
+    await harness.connect(FULL_ID);
+    let closed = false;
+    const close = async () => {
+      closed = true;
+      await harness.callRpc("unregister", { instanceID: `live-${FULL_ID}` });
+    };
+    if (phase === "permission") harness.calls.assertHook = close;
+    else harness.calls.storageSetHook = async (key, value) => {
+      if (!closed && key.startsWith(JOURNAL_PREFIX) && value?.pending === "admission") await close();
+    };
+    await harness.call({ action: "send", to: FULL_ID, text: "race" });
+    assert.equal(closed, true);
+    assert.equal(harness.calls.assert.length, 1);
+    assert.equal(harness.calls.prompt.length, 1);
+    assert.equal(harness.calls.prompt[0].resume, true);
+    const pending = await harness.callRpc("pending", { sessionID: "ses_current" });
+    assert.equal(pending.outgoing.length, 1);
+    assert.equal(pending.outgoing[0].state, "admitted");
+  }
 });
 
 test("restart with an unresolved admission refuses protocol follow-ups", async () => {
   const storage = new Map();
   const first = await makeHarness({ storage });
-  await first.connect(FULL_ID);
-  let closed = false;
+  first.calls.failPrompt = true;
   first.calls.storageSetHook = async (key, value) => {
-    if (!key.startsWith(JOURNAL_PREFIX)) return;
-    if (!closed && value?.pending === "admission") {
-      closed = true;
-      await first.callRpc("unregister", { instanceID: `live-${FULL_ID}` });
-      return;
+    if (key.startsWith(JOURNAL_PREFIX) && value?.state === "uncertain") {
+      throw new Error("terminal write down");
     }
-    if (value?.state === "failed") throw new Error("terminal write down");
   };
   await assert.rejects(
-    first.call({ action: "send", to: FULL_ID, text: "write race" }),
-    /not connected/,
+    first.call({ action: "send", to: FULL_ID, text: "native admission race" }),
+    /admission is unconfirmed/,
   );
+  assert.equal(first.calls.prompt.length, 1);
   const [key] = journalKeys(storage);
   assert.ok(key);
   assert.equal(storage.get(key).pending, "admission");

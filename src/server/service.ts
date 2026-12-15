@@ -68,7 +68,6 @@ import type {
 } from "./model.js";
 import {
   connectedSessionIDs,
-  isSessionConnected,
   purgePresence,
   readPresence,
   removePresence,
@@ -95,7 +94,6 @@ type Admission = {
   targetID: string;
   senderID: string;
   label: string;
-  requireConnected?: boolean;
   /** Deterministic native inbox ID for a direct image send. */
   nativeMessageID?: string;
   /** Resolves the one authorized image after the durable intent write. */
@@ -1031,7 +1029,7 @@ export class SessionCommsService {
   ): Promise<SessionSummary> {
     if (fullIDOnly && !FULL_SESSION_ID.test(target.trim())) {
       throw new SessionCommsError(
-        `Agent send, ask, and handover require a full session ID from the connected roster. Received ${quote(target.trim())}. Titles, prefixes, and aliases are not accepted.`,
+        `Agent send, ask, and handover require a full session ID from the roster. Received ${quote(target.trim())}. Titles, prefixes, and aliases are not accepted.`,
       );
     }
     const resolved = await resolveSession(this.ctx, target, {
@@ -1044,17 +1042,6 @@ export class SessionCommsService {
     return resolved;
   }
 
-  /**
-   * Checked after permission and again after the durable intent, immediately
-   * before the queue call. A closed target fails as confirmed not sent.
-   */
-  private async requireConnected(targetID: string): Promise<void> {
-    if (await isSessionConnected(this.ctx, this.coordination.presenceNow(), targetID)) return;
-    throw new SessionCommsError(
-      `Target session ${quote(targetID)} is not connected. Use a full session ID from the connected roster.`,
-    );
-  }
-
   private async queue(
     targetID: string,
     envelope: PeerEnvelope,
@@ -1063,6 +1050,7 @@ export class SessionCommsService {
     senderID: string,
     messageID?: string,
     image?: string,
+    resume?: true,
   ): Promise<string | undefined> {
     const result = await this.ctx.session.prompt({
       sessionID: targetID,
@@ -1072,6 +1060,7 @@ export class SessionCommsService {
         : formatEnvelope(envelope),
       ...(image === undefined ? {} : { files: [{ uri: image }] }),
       delivery: "queue",
+      ...(resume === undefined ? {} : { resume }),
       metadata: {
         source: "opencode-session-comms",
         kind,
@@ -1204,23 +1193,7 @@ export class SessionCommsService {
   /** Shared admission: durable intent, retention, queue, and unconfirmed-outcome reporting. */
   private async admit(admission: Admission): Promise<void> {
     const { request, envelope, kind, targetID, senderID, label } = admission;
-    if (admission.requireConnected) await this.requireConnected(targetID);
     await this.intent(request, "admission", label);
-    if (admission.requireConnected) {
-      try {
-        await this.requireConnected(targetID);
-      } catch (error) {
-        request.pending = undefined;
-        request.state = "failed";
-        request.failure = messageOf(error);
-        request.inFlight = false;
-        this.retain(request);
-        await this.tryWrite(request);
-        await this.prune();
-        await this.emit(request);
-        throw error;
-      }
-    }
     this.retain(request);
     if (admission.consume) {
       try {
@@ -1288,6 +1261,7 @@ export class SessionCommsService {
         senderID,
         request.messageID ?? admission.nativeMessageID,
         image?.dataUrl,
+        true, // Wake the existing session without steering or replacing its active turn.
       );
       if (admissionID !== undefined) request.admissionID = admissionID;
     } catch (error) {
@@ -1809,7 +1783,6 @@ export class SessionCommsService {
       targetID: target.id,
       senderID: sender.id,
       label,
-      ...(agentTool ? { requireConnected: true } : {}),
     });
     await this.complete(request, label);
     return { request, target };
@@ -1894,7 +1867,6 @@ export class SessionCommsService {
         targetID: target.id,
         senderID: sender.id,
         label,
-        requireConnected: true,
         nativeMessageID,
         provenance: {
           messageID: nativeMessageID,
@@ -1985,7 +1957,6 @@ export class SessionCommsService {
       targetID: target.id,
       senderID: sender.id,
       label,
-      ...(agentTool ? { requireConnected: true } : {}),
       onRetained: () => {
         resultPromise = this.createWaiter(request, input.signal);
       },
@@ -2286,7 +2257,6 @@ export class SessionCommsService {
       targetID: target.id,
       senderID: sender.id,
       label,
-      ...(agentTool ? { requireConnected: true } : {}),
     });
     await this.complete(request, label);
     return { request, target };

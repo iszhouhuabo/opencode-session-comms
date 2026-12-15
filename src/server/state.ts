@@ -1,8 +1,8 @@
 import type { RequestRecord, Waiter } from "./model.js";
 
 /**
- * Coordination state for one independently loaded entrypoint module.
- * Storage stays shared; requests, waiters, mutex chains, and the presence clock are not.
+ * Live coordination for one entrypoint URL in a server process.
+ * Other installations and other server processes keep independent registries.
  */
 export type CoordinationState = {
   readonly requests: Map<string, RequestRecord>;

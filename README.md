@@ -9,7 +9,7 @@ It is an independent implementation, not a Pi extension or a compatible Pi broke
 
 - OpenCode V2. The package is built against `@opencode/plugin` 2.2.7 and its isolated runtime smoke test passed on OpenCode 2.3.2.
 - Readable incoming messages with model-only routing hints, including automatic ask guidance, use OpenCode 2.3.0 or later. Older hosts keep the message envelope visible so agents can still find request IDs.
-- Both sessions must use the same OpenCode server.
+- Both sessions must use the same OpenCode server and the same installed copy of the plugin.
 - Node.js 24 and npm are needed only for the documented development checks.
 
 OpenCode already provides session discovery and durable prompt queues.
@@ -81,9 +81,9 @@ session_comms({
 })
 ```
 
-Use a full session ID from the connected roster for agent `send`, `ask`, and `handover`.
-If the target is no longer connected, the agent tool does not queue the message or fall back to history.
-To deliberately contact a closed session, choose it in the manual picker. Doing so can wake it. The agent tool does not offer an offline override.
+Use a full session ID for agent `send`, `ask`, and `handover`. Use `list` or `list-cwd` with `connectedOnly: false` to find saved sessions that have no open tab.
+The server-side tool does not require TUI or Rune presence to deliver. From Web UI or Desktop, load the plugin on the OpenCode server used by both sessions. The optional presence adapters still power the connected-only roster and existing TUI shortcuts.
+A saved session can resume without a client tab. Its server, project and configured model must be available; this is not disconnected-machine delivery.
 Self-send and archived recipients fail without delivery. The RPC still accepts a unique ID prefix, exact title, or alias and rejects ambiguous matches.
 
 The optional `directory` field filters `list` and constrains target selection for `send`, `ask`, and `handover`.
@@ -190,7 +190,7 @@ Resources identify the affected session.
 Tool calls attach their tool source and agent metadata.
 Your existing OpenCode permission rules determine whether an action is allowed, denied, or requires confirmation.
 
-Messages enter the recipient's durable inbox with `delivery: "queue"`.
+Messages enter the recipient's durable inbox with `delivery: "queue"` and explicit `resume: true` on new admissions. The same native path handles both open and saved sessions. The plugin never creates or forks a target session.
 The plugin does not interrupt the recipient or claim that queue admission confirms agent processing.
 Processing can start a model turn under the recipient's existing OpenCode configuration.
 
