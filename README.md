@@ -5,6 +5,18 @@ Direct session-to-session messaging and coordination for OpenCode V2.
 This project adapts the coordination model of [Pi Intercom](https://github.com/nicobailon/pi-intercom).
 It is an independent implementation, not a Pi extension or a compatible Pi broker client.
 
+## 这个 fork 有什么不同 / What this fork changes
+
+这是基于 `opencode-session-comms@0.2.1` 的离线会话版（`0.2.1-offline.1`），不是上游 `main` 上的 Project Comms。
+
+- **历史会话可直接联系。** 使用原有的 `list` 或 `list-cwd`，并传 `connectedOnly: false`，查到完整 `ses_…` ID。不传这个参数时，仍默认只列在线会话。
+- **关掉标签页也能收消息并恢复执行。** `send`、`ask` 和 `handover` 不再要求目标有客户端心跳；改用 OpenCode 原生队列恢复已有会话。忙时在当前任务后排队，不打断任务，不创建新会话或 Subagent，原上下文仍在。
+- **同一服务里的不同项目可以互相问答。** 接收方调用 `reply` 后，结果按原请求 ID 回给发起方。原有权限检查、回执、超时、取消和持久化规则不变，不需要额外通信服务。
+
+**验证范围：** Linux 上真实 OpenCode 2.2.7、2.5.1 已验证历史发现、跨项目双向收发、`ask` 回复和忙时排队。模型响应来自可复现的本地测试桩。单测 239 通过、0 失败、3 个上游既有跳过。Web UI、Desktop/Rune、真实 TUI 和 Windows 未实测。
+
+**边界：** “离线”仅指目标会话没有打开的标签页。OpenCode 服务和模型仍须可用；双方须连接同一服务、使用同一份插件。投递回执不代表目标已执行。
+
 ## Requirements
 
 - OpenCode V2. The package is built against `@opencode/plugin` 2.2.7 and its isolated runtime smoke test passed on OpenCode 2.3.2.
@@ -16,27 +28,30 @@ OpenCode already provides session discovery and durable prompt queues.
 This plugin uses those APIs instead of running a separate broker.
 Agent discovery defaults to connected sessions. Open tabs in the terminal UI or Rune desktop count; the manual terminal picker can still show saved sessions.
 
-## Install
+## Install this fork
 
-Install it with OpenCode's plugin manager. This installs the package and adds it to OpenCode's global configuration:
+This build is not published to npm. `opencode plugin add opencode-session-comms` installs the upstream package, not this fork.
+
+To build from this branch, use Node.js 24 and npm:
 
 ```sh
-opencode plugin add opencode-session-comms
+git clone --branch offline-session-comms https://github.com/iszhouhuabo/opencode-session-comms.git
+cd opencode-session-comms
+npm ci
+npm run build
 ```
 
-For one project, add it to the existing `plugins` array in that project's `opencode.jsonc` instead:
+If you already have the `0.2.1-offline.1.tgz` file, you can instead install it using `npm install --prefix <install-directory> <path-to-tgz>`.
+
+In your existing `opencode.json(c)`, replace only the upstream plugin entry with the absolute path to the checkout directory, or to the installed `node_modules/opencode-session-comms` directory. Keep the other plugin entries. For example:
 
 ```jsonc
 {
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": ["opencode-session-comms"]
+  "plugins": ["/absolute/path/to/opencode-session-comms"]
 }
 ```
 
-Keep all existing configuration entries.
-One package entry loads both the server and terminal UI parts in the standard OpenCode TUI and native preview clients with TypeScript plugin support. Rune's native desktop client needs the separate Luau adapter below in addition to the server plugin.
-Session Comms does not require changes to `AGENTS.md`.
-OpenCode watches configuration changes. Use `/reload` if the plugin does not appear.
+Restart the OpenCode server that hosts both sessions. The server-side agent tool does not require a TUI client or the optional Rune presence adapter.
 
 ### Rune native desktop
 
