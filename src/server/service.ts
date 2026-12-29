@@ -1190,8 +1190,31 @@ export class SessionCommsService {
     };
   }
 
-  /** Shared admission: durable intent, retention, queue, and unconfirmed-outcome reporting. */
+  /** Deduplicate host retries by exact tool call identity, not by message content. */
+  private async runInitialTool<T>(sessionID: string, targetID: string, origin: Origin, run: () => Promise<T>): Promise<T> {
+    const source = origin.source;
+    if (origin.via !== "tool" || !source || !source.messageID || !source.id) return run();
+    const key = createHash("sha256").update(JSON.stringify([sessionID, source.messageID, source.id])).digest("hex");
+    const release = this.coordination.claimToolInvocation(key, targetID);
+    try {
+      return await run();
+    } finally {
+      release();
+    }
+  }
+
+  /** Reserve capacity before journaling or consuming an image authorization. */
   private async admit(admission: Admission): Promise<void> {
+    const release = this.coordination.acquireAdmission(admission.targetID);
+    try {
+      await this.admitReserved(admission);
+    } finally {
+      release();
+    }
+  }
+
+  /** Shared admission: durable intent, retention, queue, and unconfirmed-outcome reporting. */
+  private async admitReserved(admission: Admission): Promise<void> {
     const { request, envelope, kind, targetID, senderID, label } = admission;
     await this.intent(request, "admission", label);
     this.retain(request);
@@ -1291,6 +1314,9 @@ export class SessionCommsService {
       throw new SessionCommsError(
         `Request ${quote(request.id)} has an unresolved reply delivery; the ${delivery.action} notice was not sent. Do not resend automatically.`,
       );
+    }
+    if (request.uncertain !== undefined) {
+      throw new SessionCommsError(`Request ${quote(request.id)} has an unresolved ${request.uncertain} delivery; the ${delivery.action} notice was not sent. Do not resend automatically.`);
     }
     await this.intent(request, delivery.action, delivery.intent);
     let image: ImageSource | undefined =
@@ -1772,20 +1798,22 @@ export class SessionCommsService {
     const text = requiredText(input.text);
     const agentTool = origin.via === "tool";
     const target = await this.resolveTarget(input.sessionID, input.target, input.directory, agentTool);
-    await this.assertPermission(input.sessionID, "session_comms.send", target.id, origin);
-    const sender = await senderSession(this.ctx, input.sessionID);
-    const request = this.newRequest("message", sender.id, target.id, text, input.attachments);
-    const label = `Session Comms message ${request.id}`;
-    await this.admit({
-      request,
-      envelope: this.bodyEnvelope("message", request.id, sender, text, input.attachments),
-      kind: "message",
-      targetID: target.id,
-      senderID: sender.id,
-      label,
+    return this.runInitialTool(input.sessionID, target.id, origin, async () => {
+      await this.assertPermission(input.sessionID, "session_comms.send", target.id, origin);
+      const sender = await senderSession(this.ctx, input.sessionID);
+      const request = this.newRequest("message", sender.id, target.id, text, input.attachments);
+      const label = `Session Comms message ${request.id}`;
+      await this.admit({
+        request,
+        envelope: this.bodyEnvelope("message", request.id, sender, text, input.attachments),
+        kind: "message",
+        targetID: target.id,
+        senderID: sender.id,
+        label,
+      });
+      await this.complete(request, label);
+      return { request, target };
     });
-    await this.complete(request, label);
-    return { request, target };
   }
 
   /**
@@ -1854,13 +1882,14 @@ export class SessionCommsService {
         "This image send authorization was already used or is still being processed. Send a fresh user message with a new directive.",
       );
     }
+    const releaseAdmission = this.coordination.acquireAdmission(target.id);
     const request = this.newRequest("message", sender.id, target.id, text, []);
     request.id = requestID;
     request.owner = this.token;
     this.requests.set(requestID, request);
     const label = `Session Comms message ${request.id}`;
     try {
-      await this.admit({
+      await this.admitReserved({
         request,
         envelope: this.bodyEnvelope("message", request.id, sender, text, [], nativeMessageID),
         kind: "message",
@@ -1912,6 +1941,8 @@ export class SessionCommsService {
         await this.emit(request);
       }
       throw error;
+    } finally {
+      releaseAdmission();
     }
     await this.complete(request, label);
     return { request, target };
@@ -1939,36 +1970,39 @@ export class SessionCommsService {
     if (input.signal?.aborted) throw new SessionCommsError("Ask aborted before delivery.");
     const agentTool = origin.via === "tool";
     const target = await this.resolveTarget(input.sessionID, input.target, input.directory, agentTool);
-    await this.assertPermission(input.sessionID, "session_comms.ask", target.id, origin);
-    const sender = await senderSession(this.ctx, input.sessionID);
-    if (this.waiters.size >= MAX_RETAINED_REQUESTS) {
-      throw new SessionCommsError(
-        `Too many pending asks (limit ${MAX_RETAINED_REQUESTS}). Wait for a reply, timeout, or abort before asking again.`,
-      );
-    }
-    const request = this.newRequest("ask", sender.id, target.id, text, input.attachments);
-    if (input.requestImage === true) request.requestImage = true;
-    const label = `Session Comms ask ${request.id}`;
-    let resultPromise!: Promise<AskResult>;
-    await this.admit({
-      request,
-      envelope: this.bodyEnvelope("ask", request.id, sender, text, input.attachments),
-      kind: "ask",
-      targetID: target.id,
-      senderID: sender.id,
-      label,
-      onRetained: () => {
-        resultPromise = this.createWaiter(request, input.signal);
-      },
-      onFailure: () => this.settle(request.id, { status: "aborted", request }),
+    return this.runInitialTool(input.sessionID, target.id, origin, async () => {
+      await this.assertPermission(input.sessionID, "session_comms.ask", target.id, origin);
+      const sender = await senderSession(this.ctx, input.sessionID);
+      // Reserve synchronously across service instances before the journal awaits.
+      const releaseAsk = this.coordination.acquireAsk();
+      try {
+        const request = this.newRequest("ask", sender.id, target.id, text, input.attachments);
+        if (input.requestImage === true) request.requestImage = true;
+        const label = `Session Comms ask ${request.id}`;
+        let resultPromise!: Promise<AskResult>;
+        await this.admit({
+          request,
+          envelope: this.bodyEnvelope("ask", request.id, sender, text, input.attachments),
+          kind: "ask",
+          targetID: target.id,
+          senderID: sender.id,
+          label,
+          onRetained: () => {
+            resultPromise = this.createWaiter(request, input.signal);
+          },
+          onFailure: () => this.settle(request.id, { status: "aborted", request }),
+        });
+        if (this.disposed) return { result: await resultPromise, target };
+        await this.complete(request, label, {
+          armTimeoutMs: timeoutMs,
+          onFailure: () => this.settle(request.id, { status: "aborted", request }),
+        });
+        const result = await resultPromise;
+        return { result, target };
+      } finally {
+        releaseAsk();
+      }
     });
-    if (this.disposed) return { result: await resultPromise, target };
-    await this.complete(request, label, {
-      armTimeoutMs: timeoutMs,
-      onFailure: () => this.settle(request.id, { status: "aborted", request }),
-    });
-    const result = await resultPromise;
-    return { result, target };
   }
 
   async reply(
@@ -2014,6 +2048,13 @@ export class SessionCommsService {
       throw new SessionCommsError(
         `Reply delivery for request ${quote(request.id)} is unconfirmed after an interruption. Do not resend automatically.`,
       );
+    }
+    if (request.uncertain !== undefined) {
+      throw new SessionCommsError(`Request ${quote(request.id)} has an unresolved ${request.uncertain} delivery; the reply was not sent. Do not resend automatically.`);
+    }
+    if (request.ackInFlight || request.cancelInFlight ||
+        ((request.inFlight || request.pending !== undefined) && !(this.waiters.has(request.id) && !hasImage && request.pending === "admission"))) {
+      throw new SessionCommsError(`Request ${quote(request.id)} has another protocol transition in progress; the ${hasImage ? "image reply" : "reply"} was not sent. Retry after it completes.`);
     }
     request.replyInFlight = true;
     request.imageReplyInFlight = hasImage;
@@ -2133,6 +2174,9 @@ export class SessionCommsService {
         `An image reply is being delivered for request ${quote(request.id)}; the acknowledgment was not sent. Retry after it completes.`,
       );
     }
+    if (request.inFlight || request.pending !== undefined || request.replyInFlight || request.cancelInFlight) {
+      throw new SessionCommsError(`Request ${quote(request.id)} has another protocol transition in progress; the acknowledgment was not sent. Retry after it completes.`);
+    }
     request.ackInFlight = true;
     try {
       await this.assertPermission(input.sessionID, "session_comms.acknowledge", request.from, origin);
@@ -2193,6 +2237,9 @@ export class SessionCommsService {
         `An image reply is being delivered for request ${quote(request.id)}; the cancellation notice was not sent. Retry after it completes.`,
       );
     }
+    if (request.inFlight || request.pending !== undefined || request.replyInFlight || request.ackInFlight) {
+      throw new SessionCommsError(`Request ${quote(request.id)} has another protocol transition in progress; the cancellation notice was not sent. Retry after it completes.`);
+    }
     request.cancelInFlight = true;
     try {
       await this.assertPermission(input.sessionID, "session_comms.cancel", request.to, origin);
@@ -2237,29 +2284,31 @@ export class SessionCommsService {
       input.task === undefined ? undefined : boundedText(input.task, "Handover task", MAX_TASK_CHARS);
     const agentTool = origin.via === "tool";
     const target = await this.resolveTarget(input.sessionID, input.target, input.directory, agentTool);
-    await this.assertPermission(input.sessionID, "session_comms.handover", target.id, origin);
-    const sender = await senderSession(this.ctx, input.sessionID);
-    const request = this.newRequest("handover", sender.id, target.id, summary, input.attachments);
-    const label = `Session Comms handover ${request.id}`;
-    await this.admit({
-      request,
-      envelope: {
-        type: "session_comms",
-        version: 1,
+    return this.runInitialTool(input.sessionID, target.id, origin, async () => {
+      await this.assertPermission(input.sessionID, "session_comms.handover", target.id, origin);
+      const sender = await senderSession(this.ctx, input.sessionID);
+      const request = this.newRequest("handover", sender.id, target.id, summary, input.attachments);
+      const label = `Session Comms handover ${request.id}`;
+      await this.admit({
+        request,
+        envelope: {
+          type: "session_comms",
+          version: 1,
+          kind: "handover",
+          id: request.id,
+          sender: senderOf(sender),
+          summary,
+          ...(task === undefined ? {} : { task }),
+          ...(input.attachments.length > 0 ? { attachments: input.attachments } : {}),
+        },
         kind: "handover",
-        id: request.id,
-        sender: senderOf(sender),
-        summary,
-        ...(task === undefined ? {} : { task }),
-        ...(input.attachments.length > 0 ? { attachments: input.attachments } : {}),
-      },
-      kind: "handover",
-      targetID: target.id,
-      senderID: sender.id,
-      label,
+        targetID: target.id,
+        senderID: sender.id,
+        label,
+      });
+      await this.complete(request, label);
+      return { request, target };
     });
-    await this.complete(request, label);
-    return { request, target };
   }
 
   async name(

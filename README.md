@@ -1,19 +1,19 @@
 # OpenCode Session Comms
 
-Direct session-to-session messaging and coordination for OpenCode V2.
+Native session-to-session messaging for OpenCode V2, including saved sessions and cross-project coordination on the same server.
 
 This project adapts the coordination model of [Pi Intercom](https://github.com/nicobailon/pi-intercom).
 It is an independent implementation, not a Pi extension or a compatible Pi broker client.
 
-## What this fork changes
+## Features
 
-This fork adds offline session delivery to `opencode-session-comms@0.2.1` as version `@iszhouhuabo/opencode-session-comms@0.2.1`. Upstream `main` contains the separate Project Comms implementation.
+This fork builds on the MIT-licensed [Session Comms](https://github.com/giannisCKS/opencode-session-comms) 0.2.1 implementation. It adds offline delivery and strengthens message handling without a separate broker.
 
 - **Find saved sessions.** Run `list` or `list-cwd` with `connectedOnly: false` to find the full `ses_…` ID of a session with no open tab. The default list still shows only connected sessions.
 - **Send messages without keeping the recipient’s tab open.** `send`, `ask`, and `handover` use OpenCode’s native queue to resume an existing session without a client heartbeat. If the recipient is busy, the message waits for the current turn to finish. The session keeps its conversation history, and the plugin creates no new session or subagent.
-- **Get replies across projects on the same server.** When the recipient calls `reply`, the plugin uses the original request ID to return the answer to the sender. Existing permission checks, receipts, timeouts, cancellation, and persistence rules are unchanged. No separate messaging service is required.
+- **Get replies across projects on the same server.** When the recipient calls `reply`, the plugin uses the original request ID to return the answer to the sender. Existing permission checks, receipts, timeouts, cancellation, and persistence remain in place.
 
-**Verified:** Real OpenCode 2.2.7 and 2.5.1 servers on Linux passed tests for saved-session discovery, two-way cross-project delivery, correlated `ask` replies, and queuing while the recipient was busy. Model responses came from a deterministic local test fixture. Unit tests: 239 passed, 0 failed, 3 skipped by upstream. Web UI, Desktop/Rune, the interactive TUI, and Windows were not tested directly.
+- **Reliable message handling.** Per-recipient rate and concurrency limits, tool-call retry deduplication, and guarded request transitions help prevent accidental duplicate delivery and conflicting replies.
 
 **Scope:** “Offline” means the target session has no open client tab. Both sessions must use the same running OpenCode server and the same installed copy of the plugin, and the model must be available. A queue receipt confirms acceptance, not that the recipient has processed the message.
 
@@ -30,7 +30,7 @@ Agent discovery defaults to connected sessions. Open tabs in the terminal UI or 
 
 ## Install this fork
 
-To install this fork from npm, remove any upstream `opencode-session-comms` entry from your OpenCode configuration, then run:
+Remove any upstream `opencode-session-comms` entry from your OpenCode configuration, then install from npm:
 
 ```sh
 opencode plugin add @iszhouhuabo/opencode-session-comms
@@ -47,7 +47,7 @@ npm ci
 npm run build
 ```
 
-If you already have the `0.2.1-offline.1.tgz` file, you can instead install it using `npm install --prefix <install-directory> <path-to-tgz>`.
+To install from a release tarball, run `npm install --prefix <install-directory> <path-to-tgz>`.
 
 In your existing `opencode.json(c)`, replace only the upstream plugin entry with the absolute path to the checkout directory, or to the installed `node_modules/opencode-session-comms` directory. Keep the other plugin entries. For example:
 
@@ -142,6 +142,32 @@ Reload restores retained correlation, so later replies can find the original sen
 Active ask waits do not survive restart; a later reply enters the sender's queue instead.
 Interrupted admission becomes `uncertain`. The plugin never automatically retries an uncertain operation.
 If durable storage fails after queue admission, the action reports that partial completion. Do not resend blindly.
+
+### Delivery reliability
+
+- Initial delivery (send, ask and handover) has process-local admission backpressure:
+  256 simultaneous admissions and a burst of 256 per recipient, refilling at 32 per second,
+  with a global simultaneous limit of 512. A locally refused admission is explicitly
+  reported as not sent; already admitted input is not dropped or replayed.
+- Text send, ask and handover from the agent tool reject re-execution of the same
+  host tool-call identity during the call and for five minutes after completion.
+  Different calls with identical text are independent. Tracking space is reserved
+  after resolving the recipient, before permission checks or durable admission;
+  one recipient cannot consume all shared capacity. There are at most 256 active
+  calls per recipient and 512 globally, and 10,240 active-plus-completed identities
+  per recipient and 65,536 globally. Active identities never expire, completed
+  identities expire in completion order, and no unexpired identity is evicted to
+  accept a new call. Sustained overload across multiple recipients can reach the
+  global bound; overflow is explicitly refused before delivery. This is an
+  in-process safeguard, not a cross-restart exactly-once guarantee; RPC calls
+  have no tool-call identity.
+- The 200 pending-ask limit is reserved before asynchronous journal work. Concurrent
+  protocol transitions on the same request are fenced; an unconfirmed action is not
+  silently overwritten. An inline text reply can still satisfy a waiting ask during
+  its initial native admission. Check pending/status before retrying uncertain actions.
+
+These safeguards do not change the public action schema or replace native OpenCode
+queue/resume. The plugin cannot inspect or retract the host's admitted input queue.
 
 ## Explicit attachments and handover
 
@@ -254,7 +280,7 @@ Tests for the disabled server slash commands are intentionally skipped.
 Set `SESSION_COMMS_PLUGIN_PATH` to an installed package directory to smoke-test a packed installation instead of the source checkout; set `OPENCODE_BIN` when `opencode` is not on `PATH`.
 On OpenCode 2.3.2, the source checkout and packed tarball installation each passed 15 checks for plugin loading, disabled server slash-command registration, and read-only RPC list, status, and pending operations.
 Those smoke tests created no prompts and sent no messages.
-TUI rendering, live message processing, mutating RPC operations, live cross-project routing, and shared-service activation remain unverified.
+Native delivery tests also exercise saved-session discovery, bidirectional cross-project messaging, request/reply correlation and concurrent admissions using OpenCode 2.2.7 and 2.5.1 on Linux and 2.3.0 and 2.6.5 on macOS. The Linux model fixture is deterministic; macOS checks use native transport and explicit RPC replies.
 
 For a local development load, build first and add the checkout directory to `plugins`:
 

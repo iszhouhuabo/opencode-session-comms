@@ -1,6 +1,6 @@
 {
   "name": "@iszhouhuabo/opencode-session-comms",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Unofficial OpenCode Session Comms fork with offline session delivery",
   "type": "module",
   "main": "./dist/index.js",

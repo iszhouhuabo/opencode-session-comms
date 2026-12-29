@@ -105,6 +105,7 @@ async function makeHarness(options = {}) {
     disposed: { tool: 0, command: 0, rpc: 0, session: 0 },
   };
   let tool;
+  let nextCall = 0;
   const commands = new Map();
   const rpcHandlers = new Map();
   if (options.aliases) calls.storage.set("session_comms.aliases.v1", options.aliases);
@@ -254,12 +255,12 @@ async function makeHarness(options = {}) {
       assert.ok(tool, "tool was not registered");
       return tool;
     },
-    async call(input, sessionID = "ses_current", signal = new AbortController().signal) {
+    async call(input, sessionID = "ses_current", signal = new AbortController().signal, identity = undefined) {
       const result = await tool.execute(input, {
         sessionID,
         agent: "build",
-        messageID: "msg-1",
-        id: "call-1",
+        messageID: identity?.messageID ?? "msg-1",
+        id: identity?.id ?? `call-${++nextCall}`,
         signal,
         progress: async () => {},
       });
@@ -5900,4 +5901,239 @@ test("presence capacity is bounded and expires before overflow is rejected", asy
   const fresh = await harness.callRpc("register", { instanceID: "client-after-expiry" });
   assert.equal(fresh.instanceID, "client-after-expiry");
   await harness.cleanup();
+});
+
+test("one host tool call identity cannot queue twice; distinct calls may have identical text", async () => {
+  const harness = await makeHarness();
+  const input = { action: "send", to: FULL_ID, text: "same content" };
+  const signal = new AbortController().signal;
+  const identity = { messageID: "msg-retry", id: "call-retry" };
+  await harness.call(input, "ses_current", signal, identity);
+  await assert.rejects(harness.call(input, "ses_current", signal, identity), /Duplicate tool invocation/);
+  await harness.call(input, "ses_current", signal, { ...identity, id: "call-new" });
+  assert.equal(harness.calls.prompt.length, 2);
+  assert.notEqual(harness.calls.prompt[0].metadata.requestID, harness.calls.prompt[1].metadata.requestID);
+});
+
+test("concurrent retries of an ask do not create a second waiter or queue", async () => {
+  const harness = await makeHarness();
+  const input = { action: "ask", to: FULL_ID, text: "answer me", timeoutMs: 1000 };
+  const signal = new AbortController().signal;
+  const identity = { messageID: "msg-retry", id: "call-ask" };
+  const pending = harness.call(input, "ses_current", signal, identity);
+  await waitFor(() => harness.calls.prompt.length === 1);
+  await assert.rejects(harness.call(input, "ses_current", signal, identity), /Duplicate tool invocation/);
+  await harness.call({ action: "reply", replyTo: requestIDFrom(harness.calls.prompt[0]), text: "answer" }, FULL_ID);
+  assert.match(await pending, /answer/);
+  assert.equal(harness.calls.prompt.length, 1);
+});
+
+test("admission capacity and refill are bounded per target, release is idempotent", async () => {
+  const { createCoordinationState } = await import("../dist/server/state.js");
+  let now = 100;
+  const state = createCoordinationState(() => now);
+  const releases = Array.from({ length: 256 }, () => state.acquireAdmission(FULL_ID));
+  assert.throws(() => state.acquireAdmission(FULL_ID), /not sent/);
+  const other = state.acquireAdmission(FULL_ID_OTHER);
+  other();
+  releases[0]();
+  releases[0]();
+  assert.throws(() => state.acquireAdmission(FULL_ID), /not sent/);
+  now += 32;
+  const retry = state.acquireAdmission(FULL_ID);
+  retry();
+  for (const release of releases) release();
+  state.reset();
+  state.acquireAdmission(FULL_ID)();
+});
+
+test("tool idempotency retains completed identities for five minutes without message content", async () => {
+  const { createCoordinationState } = await import("../dist/server/state.js");
+  let now = 100;
+  const state = createCoordinationState(() => now);
+  const release = state.claimToolInvocation("identity", FULL_ID);
+  assert.throws(() => state.claimToolInvocation("identity", FULL_ID), /Duplicate/);
+  now += 300_000;
+  assert.throws(() => state.claimToolInvocation("identity", FULL_ID), /Duplicate/);
+  release();
+  assert.throws(() => state.claimToolInvocation("identity", FULL_ID), /Duplicate/);
+  now += 300_000;
+  state.claimToolInvocation("identity", FULL_ID)();
+});
+
+test("ack and cancel cannot overwrite an in-flight text reply's durable intent", async () => {
+  const harness = await makeHarness();
+  const sent = await harness.callRpc("send", { sessionID: "ses_current", target: "Alpha", text: "send" });
+  const id = sent.receipt.requestId;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  harness.calls.promptHook = async input => { if (input.metadata.kind === "reply") await gate; };
+  const replying = harness.callRpc("reply", { sessionID: FULL_ID, replyTo: id, text: "reply" });
+  await waitFor(() => harness.calls.prompt.length === 2);
+  await assert.rejects(harness.callRpc("acknowledge", { sessionID: FULL_ID, replyTo: id }), /another protocol transition/);
+  await assert.rejects(harness.callRpc("cancel", { sessionID: "ses_current", replyTo: id }), /another protocol transition/);
+  release();
+  assert.equal((await replying).receipt.state, "replied");
+  assert.equal(harness.calls.prompt.length, 2);
+});
+
+test("pending ask reservations enforce shared bound before asynchronous journaling", async () => {
+  const { createCoordinationState } = await import("../dist/server/state.js");
+  const state = createCoordinationState();
+  const releases = Array.from({ length: MAX_RETAINED_REQUESTS }, () => state.acquireAsk());
+  assert.throws(() => state.acquireAsk(), /Too many pending asks/);
+  releases[0]();
+  releases[0]();
+  const another = state.acquireAsk();
+  assert.throws(() => state.acquireAsk(), /Too many pending asks/);
+  another();
+  for (const release of releases) release();
+});
+
+test("saturated target rejects before new durable intent and other targets continue", async () => {
+  const harness = await makeHarness();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  harness.calls.promptHook = async input => { if (input.sessionID === FULL_ID) await gate; };
+  const sends = Array.from({ length: 256 }, (_, i) => harness.call({
+    action: "send", to: FULL_ID, text: `bounded ${i}`,
+  }));
+  try {
+    await waitFor(() => harness.calls.prompt.length === 256);
+    const keys = journalKeys(harness.calls.storage).length;
+    await assert.rejects(harness.call({ action: "send", to: FULL_ID, text: "overflow" }), /not sent|no message was sent/);
+    assert.equal(journalKeys(harness.calls.storage).length, keys);
+    assert.equal(harness.calls.prompt.length, 256);
+    assert.match(await harness.call({ action: "send", to: FULL_ID_OTHER, text: "independent" }), /queued/i);
+    assert.equal(harness.calls.prompt.length, 257);
+  } finally {
+    release();
+    await Promise.all(sends);
+  }
+});
+
+test("unknown ACK outcome cannot be overwritten by a subsequent reply or cancel", async () => {
+  const harness = await makeHarness();
+  const sent = await harness.callRpc("send", { sessionID: "ses_current", target: "Alpha", text: "request" });
+  const id = sent.receipt.requestId;
+  harness.calls.failPrompt = true;
+  await assert.rejects(harness.callRpc("acknowledge", { sessionID: FULL_ID, replyTo: id }), /Do not resend automatically/);
+  harness.calls.failPrompt = false;
+  await assert.rejects(harness.callRpc("reply", { sessionID: FULL_ID, replyTo: id, text: "reply" }), /unresolved acknowledge delivery/);
+  await assert.rejects(harness.callRpc("cancel", { sessionID: "ses_current", replyTo: id }), /unresolved acknowledge delivery/);
+  assert.equal(harness.calls.prompt.length, 2);
+  assert.equal((await harness.callRpc("pending", { sessionID: "ses_current" })).outgoing[0].state, "uncertain");
+});
+
+test("sustained 4/s calls no longer exhaust global invocation tracking at 256 seconds", async () => {
+  const { createCoordinationState } = await import("../dist/server/state.js");
+  let now = 0;
+  const state = createCoordinationState(() => now);
+  for (let i = 0; i < 1200; i++) {
+    now = i * 250;
+    state.claimToolInvocation(`A-${i}`, FULL_ID)();
+    if (i === 1023 || i === 1196) {
+      state.claimToolInvocation(`B-${i}`, FULL_ID_OTHER)();
+      assert.throws(() => state.claimToolInvocation("A-0", FULL_ID_OTHER), /Duplicate tool invocation/);
+    }
+  }
+  now = 300_000;
+  state.claimToolInvocation("A-0", FULL_ID)();
+  state.claimToolInvocation("B-after", FULL_ID_OTHER)();
+});
+
+test("completed per-recipient cap reserves protection, leaves other targets available", async () => {
+  const { createCoordinationState } = await import("../dist/server/state.js");
+  let now = 100;
+  const state = createCoordinationState(() => now);
+  for (let i = 0; i < 10_239; i++) state.claimToolInvocation(`A-${i}`, FULL_ID)();
+  const release = state.claimToolInvocation("A-last", FULL_ID);
+  assert.throws(() => state.claimToolInvocation("A-overflow", FULL_ID), /no message was sent/);
+  state.claimToolInvocation("B-1", FULL_ID_OTHER)();
+  release();
+  now += 299_999;
+  assert.throws(() => state.claimToolInvocation("A-0", FULL_ID), /Duplicate/);
+  assert.throws(() => state.claimToolInvocation("A-last", FULL_ID_OTHER), /Duplicate/);
+  assert.throws(() => state.claimToolInvocation("A-overflow", FULL_ID), /no message was sent/);
+  state.claimToolInvocation("B-2", FULL_ID_OTHER)();
+  now++;
+  state.claimToolInvocation("A-overflow", FULL_ID)();
+});
+
+test("active per-recipient and global invocation capacity are separately bounded", async () => {
+  const { createCoordinationState } = await import("../dist/server/state.js");
+  let now = 100;
+  const state = createCoordinationState(() => now);
+  const releases = Array.from({ length: 256 }, (_, i) => state.claimToolInvocation(`A-${i}`, FULL_ID));
+  assert.throws(() => state.claimToolInvocation("A-overflow", FULL_ID), /no message was sent/);
+  const other = Array.from({ length: 256 }, (_, i) => state.claimToolInvocation(`B-${i}`, FULL_ID_OTHER));
+  assert.throws(() => state.claimToolInvocation("C-new", "ses_third"), /no message was sent/);
+  now += 1_000_000;
+  assert.throws(() => state.claimToolInvocation("A-0", FULL_ID), /Duplicate/);
+  releases[0]();
+  releases[0]();
+  const c = state.claimToolInvocation("C-new", "ses_third");
+  assert.throws(() => state.claimToolInvocation("C-next", "ses_third"), /no message was sent/);
+  c();
+  for (const r of [...releases, ...other]) r();
+});
+
+test("global identity cap rejects rather than evicting protected records", async () => {
+  const { createCoordinationState } = await import("../dist/server/state.js");
+  let now = 0;
+  const state = createCoordinationState(() => now);
+  for (let i = 0; i < 65535; i++) state.claimToolInvocation(`key-${i}`, `target-${i % 7}`)();
+  const held = state.claimToolInvocation("reserved", "target-7");
+  assert.throws(() => state.claimToolInvocation("extra", "target-8"), /no message was sent/);
+  held();
+  assert.throws(() => state.claimToolInvocation("key-0", "target-8"), /Duplicate/);
+  now = 299_999;
+  assert.throws(() => state.claimToolInvocation("extra", "target-8"), /no message was sent/);
+  now = 300_000;
+  state.claimToolInvocation("extra", "target-8")();
+});
+
+test("duplicate release, reset, and backwards clock do not extend TTL or corrupt active counts", async () => {
+  const { createCoordinationState } = await import("../dist/server/state.js");
+  let now = 100;
+  const state = createCoordinationState(() => now);
+  const release = state.claimToolInvocation("A", FULL_ID);
+  now = 200;
+  release();
+  now = 100;
+  state.claimToolInvocation("B", FULL_ID)();
+  now = 300_199;
+  release();
+  assert.throws(() => state.claimToolInvocation("A", FULL_ID_OTHER), /Duplicate/);
+  now = 300_200;
+  const old = state.claimToolInvocation("A", FULL_ID);
+  state.reset();
+  const fresh = state.claimToolInvocation("A", FULL_ID_OTHER);
+  old();
+  assert.throws(() => state.claimToolInvocation("A", FULL_ID), /Duplicate/);
+  fresh();
+  assert.throws(() => state.claimToolInvocation("A", FULL_ID), /Duplicate/);
+});
+
+test("changing target on a repeated host invocation does not deliver twice", async () => {
+  const harness = await makeHarness();
+  const identity = { messageID: "msg-target-retry", id: "call-target-retry" };
+  const signal = new AbortController().signal;
+  await harness.call({ action: "send", to: FULL_ID, text: "same" }, "ses_current", signal, identity);
+  await assert.rejects(harness.call({ action: "send", to: FULL_ID_OTHER, text: "same" }, "ses_current", signal, identity), /Duplicate tool invocation/);
+  assert.equal(harness.calls.prompt.length, 1);
+});
+
+test("failed native admission releases active invocation but retains exact retry identity", async () => {
+  const harness = await makeHarness();
+  const identity = { messageID: "msg-failed-retry", id: "call-failed-retry" };
+  const signal = new AbortController().signal;
+  const input = { action: "send", to: FULL_ID, text: "uncertain" };
+  harness.calls.failPrompt = true;
+  await assert.rejects(harness.call(input, "ses_current", signal, identity), /Do not resend automatically/);
+  harness.calls.failPrompt = false;
+  await assert.rejects(harness.call(input, "ses_current", signal, identity), /Duplicate tool invocation/);
+  await harness.call({ action: "send", to: FULL_ID_OTHER, text: "independent" }, "ses_current", signal,
+    { messageID: "msg-failed-retry", id: "call-independent" });
+  assert.equal(harness.calls.prompt.length, 2);
 });
